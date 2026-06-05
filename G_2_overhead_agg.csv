@@ -1,0 +1,9 @@
+cni,phase,cpu_m_mean,cpu_m_stdev,mem_mib_mean,mem_mib_stdev,samples
+flannel,idle,10.06,2.04,16.0,4.79,18
+flannel,loaded,9.47,2.04,16.55,4.92,404
+calico_vxlan,idle,29.67,33.77,72.79,56.26,36
+calico_vxlan,loaded,41.91,50.04,72.96,56.03,816
+calico_bgp,idle,10.06,9.15,84.53,54.6,36
+calico_bgp,loaded,13.76,47.07,85.13,55.38,792
+cilium,idle,8.83,11.14,47.31,44.91,48
+cilium,loaded,8.73,10.68,46.7,43.36,1072
