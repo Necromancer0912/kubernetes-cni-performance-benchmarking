@@ -1,0 +1,5 @@
+rank,cni,tcp_mean_gbps,tcp_cv,latency_avg_ms,latency_cv,udp_thr_gbps,udp_loss_pct,cpu_loaded_m,mem_loaded_mib,performance_score,consistency_score,final_score
+1,cilium,0.1383,0.022497,89.9854,0.6021,0.0499,0.094967,11.56,45.88,90.512,100.0,95.256
+2,calico_vxlan,0.02982,0.152267,35.6074,0.084813,0.049967,0.018933,56.25,70.26,24.3956,89.2718,56.8337
+3,flannel,0.05204,0.279873,570.1142,0.255107,0.0445,10.903667,7.45,15.54,46.6029,64.1186,55.3608
+4,calico_bgp,0.03282,0.070026,nan,nan,0.046767,4.855167,12.73,87.94,29.1418,0.0,14.5709

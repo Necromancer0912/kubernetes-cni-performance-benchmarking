@@ -1,0 +1,13 @@
+cni,run,throughput_gbps,lost_pct,lost_pkts
+flannel,1,0.04,19.8811,27612
+flannel,2,0.0438,12.2244,16978
+flannel,3,0.0497,0.6055,841
+calico_vxlan,1,0.05,0.0072,10
+calico_vxlan,2,0.05,0.0122,17
+calico_vxlan,3,0.0499,0.0374,52
+calico_bgp,1,0.0417,12.9403,16618
+calico_bgp,2,0.0492,1.3277,1705
+calico_bgp,3,0.0494,0.2975,382
+cilium,1,0.0499,0.13,167
+cilium,2,0.0499,0.0833,107
+cilium,3,0.0499,0.0716,92
