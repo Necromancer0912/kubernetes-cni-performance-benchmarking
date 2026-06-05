@@ -1,0 +1,7 @@
+cni,phase,cpu_m_mean,cpu_m_stdev,mem_mib_mean,mem_mib_stdev,samples
+calico_vxlan,idle,63.1,64.66,69.86,52.18,96
+calico_vxlan,loaded,58.18,58.3,68.96,51.12,456
+calico_bgp,idle,12.21,11.51,126.37,71.64,102
+calico_bgp,loaded,14.79,13.68,126.2,71.85,456
+cilium,idle,34.03,52.83,61.49,63.7,136
+cilium,loaded,40.38,57.96,63.5,66.01,608

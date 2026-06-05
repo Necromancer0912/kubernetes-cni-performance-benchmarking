@@ -1,0 +1,194 @@
+# =============================================================================
+# G_2_iperf3_ds.yaml — iPerf3 Server DaemonSet + Service
+# Group 2 | Part 3.1
+#
+# Scaled for 512 MB benchmark tier (was 128 MB).
+# Deployes an iPerf3 server pod on every node (including control-plane).
+# Used as the server-side target for all TCP, UDP, and latency benchmarks.
+#
+# Deploy:   kubectl apply -f G_2_iperf3_ds.yaml
+# Remove:   kubectl delete -f G_2_iperf3_ds.yaml
+# =============================================================================
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: benchmark
+  labels:
+    # Required so NetworkPolicy namespace selectors work correctly
+    kubernetes.io/metadata.name: benchmark
+    app.kubernetes.io/managed-by: cni-benchmark-suite
+    group: "2"
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: iperf3-sa
+  namespace: benchmark
+
+---
+# Headless service: lets us discover individual pod IPs by pod name.
+# Used by bench scripts to get the exact server IP on k8s-worker2.
+apiVersion: v1
+kind: Service
+metadata:
+  name: iperf3-server
+  namespace: benchmark
+  labels:
+    app: iperf3-server
+spec:
+  clusterIP: None # headless — DNS resolves to individual pod IPs
+  selector:
+    app: iperf3-server
+  ports:
+    - name: iperf3-tcp
+      port: 5201
+      targetPort: 5201
+      protocol: TCP
+    - name: iperf3-udp
+      port: 5201
+      targetPort: 5201
+      protocol: UDP
+
+---
+# ClusterIP service for NodePort-free external access (optional helper).
+apiVersion: v1
+kind: Service
+metadata:
+  name: iperf3-server-clusterip
+  namespace: benchmark
+  labels:
+    app: iperf3-server
+spec:
+  selector:
+    app: iperf3-server
+  ports:
+    - name: iperf3-tcp
+      port: 5201
+      targetPort: 5201
+      protocol: TCP
+
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: iperf3-server
+  namespace: benchmark
+  labels:
+    app: iperf3-server
+    part: "3"
+    group: "2"
+  annotations:
+    description: "iPerf3 server DaemonSet for CNI performance benchmarks"
+spec:
+  selector:
+    matchLabels:
+      app: iperf3-server
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: iperf3-server
+        part: "3"
+        group: "2"
+      annotations:
+        prometheus.io/scrape: "false"
+    spec:
+      serviceAccountName: iperf3-sa
+      terminationGracePeriodSeconds: 5
+
+      # Allow scheduling on ALL nodes including control-plane
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+          effect: NoSchedule
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 30
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 30
+
+      # Spread pods across nodes (one per node — DaemonSet guarantees this)
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/os
+                    operator: In
+                    values: ["linux"]
+
+      hostNetwork: false # Use pod network — this is what we're testing
+      dnsPolicy: ClusterFirst
+
+      containers:
+        - name: iperf3
+          image: networkstatic/iperf3:latest
+          imagePullPolicy: IfNotPresent
+
+          # Run as server in a persistent loop — iperf3 exits after each client
+          # completes (normal behavior). The loop restarts it immediately so
+          # the next run always finds a listening server.
+          # -w flag is client-only. Server doesn't need explicit window tuning because it
+          # inherits the massive net.core.rmem_max (128 MiB) default from provision.sh.
+          #   At 800 Mbps = 100 MB/s, a 4 MiB buffer holds ~40 ms of traffic —
+          #   enough headroom for any CNI processing jitter without dropping packets.
+          command:
+            [
+              "sh",
+              "-c",
+              "while true; do iperf3 -s; sleep 1; done",
+            ]
+
+          ports:
+            - name: iperf3-tcp
+              containerPort: 5201
+              protocol: TCP
+            - name: iperf3-udp
+              containerPort: 5201
+              protocol: UDP
+
+          # No liveness/readiness probes — probes connect to port 5201 which
+          # causes iperf3 to exit early ("interrupt") and enter CrashLoopBackOff.
+
+          # Resources scaled to 1 Gi memory / 4-core limit.
+          # 1 Gi server: accommodates large per-connection socket queues at 800 Mbps
+          # without kernel-level drops. CPU 4000m: iPerf3 server is interrupt-bound
+          # at high PPS (especially UDP) and needs up to 4 cores to drain the NIC RX.
+          resources:
+            requests:
+              cpu: "500m"     # 0.5 core idle baseline
+              memory: "256Mi" # up from 64Mi — realistic working set at 1Gi scale
+            limits:
+              cpu: "4000m"    # high limit for server-side interrupt + eBPF processing
+              memory: "1Gi"   # up from 512Mi — user target: 1 GB server pod
+
+          # Security hardening
+          securityContext:
+            runAsNonRoot: false # iperf3 needs no special privs but image uses root
+            readOnlyRootFilesystem: false
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_RAW"] # needed for some UDP socket operations
+
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP

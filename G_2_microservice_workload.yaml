@@ -1,0 +1,588 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: microservice
+  labels:
+    kubernetes.io/metadata.name: microservice
+    app.kubernetes.io/part-of: cni-benchmark
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flask-app-code
+  namespace: microservice
+data:
+  app.py: |
+    import os
+    import time
+    import socket
+    import redis
+    from flask import Flask, jsonify, request
+
+    app = Flask(__name__)
+
+    REDIS_HOST = os.getenv("REDIS_HOST", "redis")
+    REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+    POD_NAME   = socket.gethostname()
+
+    def get_redis():
+        return redis.Redis(host=REDIS_HOST, port=REDIS_PORT,
+                           socket_connect_timeout=2, socket_timeout=2)
+
+    @app.route("/")
+    def index():
+        try:
+            r = get_redis()
+            count = r.incr("visits")
+            return jsonify({
+                "pod": POD_NAME,
+                "visits": int(count),
+                "status": "ok"
+            })
+        except Exception as e:
+            return jsonify({"error": str(e), "pod": POD_NAME}), 500
+
+    @app.route("/health")
+    def health():
+        try:
+            r = get_redis()
+            r.ping()
+            return jsonify({"status": "healthy", "pod": POD_NAME, "redis": "ok"})
+        except Exception as e:
+            return jsonify({"status": "degraded", "redis": str(e)}), 503
+
+    @app.route("/load")
+    def load():
+        """CPU-bound endpoint to generate real compute traffic."""
+        iterations = int(request.args.get("n", 50000))
+        start = time.time()
+        _ = sum(i * i for i in range(iterations))
+        elapsed = time.time() - start
+        return jsonify({"pod": POD_NAME, "iterations": iterations, "elapsed_ms": round(elapsed * 1000, 2)})
+
+    @app.route("/metrics")
+    def metrics():
+        try:
+            r = get_redis()
+            visits = int(r.get("visits") or 0)
+        except Exception:
+            visits = -1
+        return jsonify({"visits_total": visits, "pod": POD_NAME})
+
+    if __name__ == "__main__":
+        app.run(host="0.0.0.0", port=8080, threaded=True)
+
+  requirements.txt: |
+    flask==3.0.0
+    redis==5.0.1
+    gunicorn==21.2.0
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-config
+  namespace: microservice
+data:
+  nginx.conf: |
+    user nginx;
+    worker_processes auto;
+    error_log  /var/log/nginx/error.log warn;
+    pid        /var/run/nginx.pid;
+
+    events {
+        worker_connections 1024;
+        use epoll;
+    }
+
+    http {
+        access_log /var/log/nginx/access.log combined buffer=512k flush=10s;
+
+        upstream flask_backend {
+            least_conn;
+            server backend.microservice.svc.cluster.local:8080;
+            keepalive 16;
+        }
+
+        server {
+            listen 80;
+            server_name _;
+
+            location /nginx-health {
+                access_log off;
+                return 200 "nginx-ok\n";
+                add_header Content-Type text/plain;
+            }
+
+            location / {
+                proxy_pass         http://flask_backend;
+                proxy_http_version 1.1;
+                proxy_set_header   Connection      "";
+                proxy_set_header   Host            $host;
+                proxy_set_header   X-Real-IP       $remote_addr;
+                proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_read_timeout 10s;
+                proxy_send_timeout 10s;
+                proxy_connect_timeout 3s;
+            }
+
+            location /load {
+                proxy_pass http://flask_backend;
+                proxy_http_version 1.1;
+                proxy_set_header Connection "";
+                proxy_read_timeout 30s;
+            }
+        }
+    }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: microservice
+  labels:
+    app: redis
+    tier: cache
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: redis
+        tier: cache
+    spec:
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 6379
+              name: redis
+          args:
+            - redis-server
+            - --maxmemory
+            - 256mb # 256 MiB limit for 512 MB benchmark tier
+            - --maxmemory-policy
+            - allkeys-lru
+            - --save
+            - ""
+            - --appendonly
+            - "no"
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          livenessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            runAsNonRoot: true
+            runAsUser: 999
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: microservice
+  labels:
+    app: redis
+spec:
+  selector:
+    app: redis
+  ports:
+    - port: 6379
+      targetPort: 6379
+      name: redis
+  clusterIP: None
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: microservice
+  labels:
+    app: backend
+    tier: app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: backend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: backend
+        tier: app
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: backend
+                topologyKey: "kubernetes.io/hostname"
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        - name: wait-for-redis
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              echo "Waiting for Redis..."
+              until nc -z redis.microservice.svc.cluster.local 6379; do
+                echo "Redis not ready — retrying in 2s"
+                sleep 2
+              done
+              echo "Redis is up"
+          resources:
+            requests: { cpu: "10m", memory: "16Mi" }
+            limits: { cpu: "50m", memory: "32Mi" }
+        - name: pip-install
+          image: python:3.11-slim
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              pip install --quiet --target /pkgs flask==3.0.0 redis==5.0.1 gunicorn==21.2.0
+          volumeMounts:
+            - name: pip-pkgs
+              mountPath: /pkgs
+          resources:
+            requests: { cpu: "200m", memory: "256Mi" }
+            limits: { cpu: "800m", memory: "512Mi" }
+      containers:
+        - name: backend
+          image: python:3.11-slim
+          imagePullPolicy: IfNotPresent
+          workingDir: /app
+          command:
+            - sh
+            - -c
+            - |
+              /pkgs/bin/gunicorn --workers 2 --threads 4 --bind 0.0.0.0:8080 \
+                                 --timeout 30 --keep-alive 5 app:app
+          env:
+            - name: REDIS_HOST
+              value: redis.microservice.svc.cluster.local
+            - name: REDIS_PORT
+              value: "6379"
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: PYTHONPATH
+              value: "/pkgs"
+          ports:
+            - containerPort: 8080
+              name: http
+          volumeMounts:
+            - name: app-code
+              mountPath: /app
+            - name: pip-pkgs
+              mountPath: /pkgs
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "384Mi" # up from 320Mi for 512 MB benchmark tier
+            limits:
+              cpu: "900m"
+              memory: "768Mi" # up from 640Mi for 512 MB benchmark tier
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 0
+            periodSeconds: 15
+            failureThreshold: 3
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 0
+            periodSeconds: 5
+            failureThreshold: 3
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: false
+      volumes:
+        - name: app-code
+          configMap:
+            name: flask-app-code
+        - name: pip-pkgs
+          emptyDir: {}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: microservice
+  labels:
+    app: backend
+spec:
+  selector:
+    app: backend
+  ports:
+    - port: 8080
+      targetPort: 8080
+      name: http
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: backend-hpa
+  namespace: microservice
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: backend
+  minReplicas: 2
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 15
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: backend-pdb
+  namespace: microservice
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: backend
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: microservice
+  labels:
+    app: frontend
+    tier: web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+        tier: web
+    spec:
+      terminationGracePeriodSeconds: 10
+      initContainers:
+        - name: wait-for-backend
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              echo "Waiting for backend..."
+              until nc -z backend.microservice.svc.cluster.local 8080; do
+                echo "Backend not ready — retrying in 3s"
+                sleep 3
+              done
+              echo "Backend is up"
+          resources:
+            requests: { cpu: "10m", memory: "16Mi" }
+            limits: { cpu: "50m", memory: "32Mi" }
+      containers:
+        - name: frontend
+          image: nginx:1.25-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+              name: http
+          volumeMounts:
+            - name: nginx-config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "96Mi"
+            limits:
+              cpu: "400m"
+              memory: "192Mi"
+          livenessProbe:
+            httpGet:
+              path: /nginx-health
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /nginx-health
+              port: 80
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+      volumes:
+        - name: nginx-config
+          configMap:
+            name: nginx-config
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: microservice
+  labels:
+    app: frontend
+spec:
+  selector:
+    app: frontend
+  type: NodePort
+  ports:
+    - port: 80
+      targetPort: 80
+      nodePort: 30080
+      name: http
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: microservice
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-external-to-frontend
+  namespace: microservice
+spec:
+  podSelector:
+    matchLabels:
+      app: frontend
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: 80
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-frontend-to-backend
+  namespace: microservice
+spec:
+  podSelector:
+    matchLabels:
+      app: backend
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: frontend
+      ports:
+        - port: 8080
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-backend-to-redis
+  namespace: microservice
+spec:
+  podSelector:
+    matchLabels:
+      app: redis
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: backend
+      ports:
+        - port: 6379
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-kube-system
+  namespace: microservice
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
