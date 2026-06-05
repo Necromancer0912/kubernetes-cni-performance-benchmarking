@@ -4,6 +4,19 @@ A systematic benchmarking framework for evaluating the network performance and r
 
 ---
 
+## Project Report
+
+The complete academic and technical report detailing the architectural design, benchmark methodology, and detailed empirical evaluation is included in this repository:
+
+* **Research Report PDF**: [G_2_report.pdf](G_2_report.pdf)
+
+The report contains:
+* Comprehensive comparisons of TCP throughput, ICMP latency, and UDP packet loss across all four CNI configurations.
+* Resource overhead analysis, including CPU and memory footprints under idle and active traffic load.
+* A composite scoring model and ranking matrix used for CNI recommendation based on scaling requirements.
+
+---
+
 ## Problem Statement
 
 Kubernetes delegates all pod networking to CNI plugins, each of which implements the datapath differently -- overlay encapsulation (VXLAN), native routing (BGP), or kernel-level programming (eBPF). These architectural differences directly affect TCP throughput, round-trip latency, UDP reliability, and CPU/memory consumption. Despite this, most deployment decisions rely on documentation or community recommendations rather than empirical evidence.
