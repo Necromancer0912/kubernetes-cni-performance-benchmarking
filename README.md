@@ -203,6 +203,12 @@ python3 G_2_stats.py --json
 python3 G_2_analyze_cni_performance.py
 ```
 
+## Team
+
+- [Senjuti Ghosal](https://github.com/senjuti09)
+- [Samanvaya Bhardwaj](https://github.com/Samanvaya-Bhardwaj)
+- [Shagun Kaler](https://github.com/Shagun-Kaler)
+
 ## License
 
 This project is licensed under the MIT License. See [LICENSE](LICENSE).
